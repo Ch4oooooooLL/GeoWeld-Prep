@@ -1,0 +1,39 @@
+project:
+  unit: mm
+geometry:
+  linear_deflection: 0.5
+  angular_deflection: 0.35
+  precision_digits: 6
+viewer:
+  background_top: [37, 48, 65]
+  background_bottom: [15, 20, 29]
+  default_color: [155, 190, 225]
+  selection_color: [255, 183, 77]
+  edge_color: [42, 56, 73]
+import:
+  heal_shapes: true
+  create_brep_cache: true
+  missing_name_prefix: Part
+weld:
+  plate_max_thickness: 10.0
+  adjacency:
+    search_distance: 5.0
+  tee:
+    max_gap: 3.0
+    min_length: 20.0
+    normal_angle_min: 60.0
+    normal_angle_max: 120.0
+    default_width: 4.0
+  butt:
+    max_gap: 5.0
+    min_length: 20.0
+    normal_angle_max: 15.0
+  lap:
+    max_gap: 3.0
+    min_length: 20.0
+    min_overlap_area: 100.0
+    normal_angle_max: 15.0
+geometry_quality:
+  min_edge_length: 1.0
+  min_face_width: 0.5
+  min_face_area: 5.0

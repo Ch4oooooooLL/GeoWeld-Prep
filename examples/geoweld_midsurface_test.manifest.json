@@ -1,0 +1,101 @@
+{
+  "fixture": "GeoWeld Prep shell-only post-midsurface test assembly",
+  "spec_reference": "GeoWeld_Prep_SPEC.md section 30",
+  "step_file": "geoweld_midsurface_test.step",
+  "units": "mm",
+  "geometry_representation": "shell_only",
+  "expected_solid_count": 0,
+  "expected_shell_count": 23,
+  "part_count": 23,
+  "case_count": 15,
+  "cases": {
+    "01_flat": [
+      "MID_SHEET_FLAT_PLATE"
+    ],
+    "02_l_bend": [
+      "MID_SHEET_L_BEND"
+    ],
+    "03_u_channel": [
+      "MID_SHEET_U_CHANNEL"
+    ],
+    "04_z_bend": [
+      "MID_SHEET_Z_BEND"
+    ],
+    "05_six_bend": [
+      "MID_SHEET_SIX_BEND"
+    ],
+    "06_perforated_bend": [
+      "MID_SHEET_BEND_ROUND_AND_SLOT_HOLES"
+    ],
+    "07_main_rib": [
+      "MID_RIB_MAIN_PLATE",
+      "MID_RIB_INDEPENDENT_STIFFENER"
+    ],
+    "08_two_tee": [
+      "MID_TEE_01_BASE",
+      "MID_TEE_01_WEB",
+      "MID_TEE_02_BASE",
+      "MID_TEE_02_WEB"
+    ],
+    "09_butt": [
+      "MID_BUTT_LEFT_PLATE",
+      "MID_BUTT_RIGHT_PLATE"
+    ],
+    "10_lap": [
+      "MID_LAP_LOWER_PLATE",
+      "MID_LAP_UPPER_PLATE"
+    ],
+    "11_casting": [
+      "SURF_CAST_PUMP_HOUSING"
+    ],
+    "12_thick_solid": [
+      "SURF_THICK_WALL_BLOCK"
+    ],
+    "13_fasteners": [
+      "SURF_FASTENER_BOLT_M10",
+      "SURF_FASTENER_HEX_NUT_M10",
+      "SURF_FASTENER_WASHER_M10"
+    ],
+    "14_open_shell": [
+      "DEFECT_OPEN_BOX_SHELL"
+    ],
+    "15_midsurface_anomaly": [
+      "ANOMALY_OVERLAPPING_MIDSURFACES"
+    ]
+  },
+  "relation_geometry_mm": {
+    "07_main_rib": {
+      "base_midplane_z": 111.5,
+      "rib_lower_edge_z": 113.0,
+      "midsurface_gap": 1.5
+    },
+    "08_two_tee": {
+      "base_midplane_z": 1.5,
+      "web_lower_edge_z": 3.0,
+      "midsurface_gap": 1.5
+    },
+    "09_butt": {
+      "midplane_z": 1.5,
+      "edge_gap": 0.8
+    },
+    "10_lap": {
+      "source_plate_thickness": 2.0,
+      "lower_midplane_z": 1.0,
+      "upper_midplane_z": 3.8,
+      "midsurface_gap": 2.8,
+      "source_surface_gap": 0.8
+    }
+  },
+  "notes": {
+    "sheet_parts": "Zero-thickness open shells representing extracted midsurfaces.",
+    "11_casting": "Closed surface shell proxy; no TopoDS_Solid is written.",
+    "12_thick_solid": "Closed surface shell proxy; no TopoDS_Solid is written.",
+    "13_fasteners": "Closed surface shell proxies retained only for regression coverage.",
+    "14_open_shell": "Deliberately incomplete box shell.",
+    "15_midsurface_anomaly": "Overlapping faces intended to trigger manual review.",
+    "07_main_rib": "The rib lower edge is offset from the base midsurface by half the 3 mm base thickness.",
+    "08_two_tee": "Web lower edges are offset from base midsurfaces by half the 3 mm base thickness.",
+    "09_butt": "Coplanar midsurfaces with a nominal 0.8 mm edge gap.",
+    "10_lap": "For 2 mm source plates with a 0.8 mm face gap, the extracted midsurfaces are 2.8 mm apart."
+  }
+}

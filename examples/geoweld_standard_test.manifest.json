@@ -1,0 +1,69 @@
+{
+  "fixture": "GeoWeld Prep standard test assembly",
+  "spec_reference": "GeoWeld_Prep_SPEC.md section 30",
+  "step_file": "geoweld_standard_test.step",
+  "units": "mm",
+  "part_count": 23,
+  "case_count": 15,
+  "cases": {
+    "01_flat": [
+      "SHEET_FLAT_PLATE"
+    ],
+    "02_l_bend": [
+      "SHEET_L_BEND"
+    ],
+    "03_u_channel": [
+      "SHEET_U_CHANNEL"
+    ],
+    "04_z_bend": [
+      "SHEET_Z_BEND"
+    ],
+    "05_six_bend": [
+      "SHEET_SIX_BEND"
+    ],
+    "06_perforated_bend": [
+      "SHEET_BEND_ROUND_AND_SLOT_HOLES"
+    ],
+    "07_main_rib": [
+      "RIB_MAIN_PLATE",
+      "RIB_INDEPENDENT_STIFFENER"
+    ],
+    "08_two_tee": [
+      "TEE_01_BASE",
+      "TEE_01_WEB",
+      "TEE_02_BASE",
+      "TEE_02_WEB"
+    ],
+    "09_butt": [
+      "BUTT_LEFT_PLATE",
+      "BUTT_RIGHT_PLATE"
+    ],
+    "10_lap": [
+      "LAP_LOWER_PLATE",
+      "LAP_UPPER_PLATE"
+    ],
+    "11_casting": [
+      "CAST_PUMP_HOUSING"
+    ],
+    "12_thick_solid": [
+      "SOLID_THICK_WALL_BLOCK"
+    ],
+    "13_fasteners": [
+      "FASTENER_BOLT_M10",
+      "FASTENER_HEX_NUT_M10",
+      "FASTENER_WASHER_M10"
+    ],
+    "14_open_shell": [
+      "DEFECT_OPEN_BOX_SHELL"
+    ],
+    "15_midsurface_anomaly": [
+      "ANOMALY_VARIABLE_THICKNESS_WEDGE"
+    ]
+  },
+  "notes": {
+    "14_open_shell": "Deliberately open shell; it must not be treated as a closed solid.",
+    "15_midsurface_anomaly": "Variable-thickness wedge; expected to require manual review.",
+    "09_butt": "Nominal plate-edge gap is 0.8 mm.",
+    "10_lap": "Nominal face gap between plates is 0.8 mm."
+  }
+}

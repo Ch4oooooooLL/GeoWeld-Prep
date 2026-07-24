@@ -1,0 +1,147 @@
+{
+  "fixture": "GeoWeld Prep focused post-midsurface weld scenarios",
+  "step_file": "geoweld_weld_scenarios.step",
+  "units": "mm",
+  "geometry_representation": "shell_only",
+  "expected_solid_count": 0,
+  "part_count": 16,
+  "case_count": 7,
+  "cases": {
+    "01_simple_t": [
+      "SC01_SIMPLE_T_BASE",
+      "SC01_SIMPLE_T_WEB"
+    ],
+    "02_folded_t": [
+      "SC02_FOLDED_T_BASE",
+      "SC02_FOLDED_T_PROFILE_WEB"
+    ],
+    "03_triangle_three_t": [
+      "SC03_TRIANGLE_BASE",
+      "SC03_TRIANGLE_WEB_1",
+      "SC03_TRIANGLE_WEB_2",
+      "SC03_TRIANGLE_WEB_3"
+    ],
+    "04_irregular_perforated_lap": [
+      "SC04_LAP_LARGE_PLANE",
+      "SC04_LAP_SMALL_IRREGULAR_PERFORATED"
+    ],
+    "05_unequal_parallel_edge_lap": [
+      "SC05_EDGE_LAP_LONG_PLANE",
+      "SC05_EDGE_LAP_SHORT_PLANE"
+    ],
+    "06_tube_through_hole": [
+      "SC06_PLANE_WITH_R10_HOLE",
+      "SC06_R7_TUBE_SURFACE"
+    ],
+    "07_cylinder_fin_generalized_t": [
+      "SC07_CYLINDER_SURFACE_R20",
+      "SC07_RADIAL_FIN"
+    ]
+  },
+  "feature_groups": [
+    {
+      "feature_id": "FEATURE_01",
+      "assembly_name": "FEATURE_01_SIMPLE_T",
+      "case": "01_simple_t",
+      "parts": [
+        "SC01_SIMPLE_T_BASE",
+        "SC01_SIMPLE_T_WEB"
+      ]
+    },
+    {
+      "feature_id": "FEATURE_02",
+      "assembly_name": "FEATURE_02_FOLDED_T",
+      "case": "02_folded_t",
+      "parts": [
+        "SC02_FOLDED_T_BASE",
+        "SC02_FOLDED_T_PROFILE_WEB"
+      ]
+    },
+    {
+      "feature_id": "FEATURE_03",
+      "assembly_name": "FEATURE_03_TRIANGLE_THREE_T",
+      "case": "03_triangle_three_t",
+      "parts": [
+        "SC03_TRIANGLE_BASE",
+        "SC03_TRIANGLE_WEB_1",
+        "SC03_TRIANGLE_WEB_2",
+        "SC03_TRIANGLE_WEB_3"
+      ]
+    },
+    {
+      "feature_id": "FEATURE_04",
+      "assembly_name": "FEATURE_04_IRREGULAR_PERFORATED_LAP",
+      "case": "04_irregular_perforated_lap",
+      "parts": [
+        "SC04_LAP_LARGE_PLANE",
+        "SC04_LAP_SMALL_IRREGULAR_PERFORATED"
+      ]
+    },
+    {
+      "feature_id": "FEATURE_05",
+      "assembly_name": "FEATURE_05_UNEQUAL_PARALLEL_EDGE_LAP",
+      "case": "05_unequal_parallel_edge_lap",
+      "parts": [
+        "SC05_EDGE_LAP_LONG_PLANE",
+        "SC05_EDGE_LAP_SHORT_PLANE"
+      ]
+    },
+    {
+      "feature_id": "FEATURE_06",
+      "assembly_name": "FEATURE_06_TUBE_THROUGH_HOLE",
+      "case": "06_tube_through_hole",
+      "parts": [
+        "SC06_PLANE_WITH_R10_HOLE",
+        "SC06_R7_TUBE_SURFACE"
+      ]
+    },
+    {
+      "feature_id": "FEATURE_07",
+      "assembly_name": "FEATURE_07_CYLINDER_FIN_GENERALIZED_T",
+      "case": "07_cylinder_fin_generalized_t",
+      "parts": [
+        "SC07_CYLINDER_SURFACE_R20",
+        "SC07_RADIAL_FIN"
+      ]
+    }
+  ],
+  "expected_geometry": {
+    "01_simple_t": {
+      "base_to_web_edge_gap": 1.5
+    },
+    "02_folded_t": {
+      "profile_offset": 1.5,
+      "profile_type": "three line segments with one inclined fold"
+    },
+    "03_triangle_three_t": {
+      "base_to_each_web_edge_gap": 1.5,
+      "expected_t_edges": 3
+    },
+    "04_irregular_perforated_lap": {
+      "normal_gap": 2.5,
+      "hole_count": 12,
+      "smaller_boundary": "irregular decagon"
+    },
+    "05_unequal_parallel_edge_lap": {
+      "normal_gap": 2.5,
+      "lateral_edge_offset": 1.0,
+      "corresponding_edge_distance": 2.692582403567252,
+      "long_edge_length": 50.0,
+      "short_edge_length": 30.0,
+      "projected_overlap": 1.0
+    },
+    "06_tube_through_hole": {
+      "hole_radius": 10.0,
+      "tube_radius": 7.0,
+      "radial_clearance": 3.0
+    },
+    "07_cylinder_fin_generalized_t": {
+      "cylinder_radius": 20.0,
+      "cylinder_to_fin_edge_gap": 1.5
+    }
+  },
+  "notes": {
+    "gap_policy": "T gaps represent midsurface offsets rather than zero-gap solid contact.",
+    "generalized_cases": "Folded T, triangle walls, tube-hole, and cylinder-fin cases intentionally exercise nontrivial weld paths."
+  }
+}

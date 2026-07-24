@@ -1,0 +1,14 @@
+runtime/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+projects/
+Project/
+*.log
+command.tcl
+ct_reader.msg
+
