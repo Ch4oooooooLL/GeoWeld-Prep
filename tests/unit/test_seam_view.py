@@ -3,6 +3,12 @@ from geoweld_prep.ui.viewer import (
     SeamViewMode,
     seam_view_styles,
 )
+from vtkmodules.vtkRenderingCore import vtkTextRenderer
+
+
+def test_topology_legend_has_a_registered_text_renderer() -> None:
+    """Rendering the topology legend must not enter VTK without a backend."""
+    assert vtkTextRenderer.GetInstance() is not None
 
 
 def test_seam_visualization_modes_keep_welds_fully_rendered() -> None:
@@ -13,6 +19,7 @@ def test_seam_visualization_modes_keep_welds_fully_rendered() -> None:
 
     assert normal_source.representation == "surface"
     assert normal_source.opacity == 1.0
+    assert normal_source.edges
     assert translucent_source.representation == "surface"
     assert 0.0 < translucent_source.opacity < 1.0
     assert translucent_source.edges

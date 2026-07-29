@@ -15,6 +15,9 @@ import:
   create_brep_cache: true
   missing_name_prefix: Part
 weld:
+  # 0 sizes workers dynamically from the CPU fraction and amount of work.
+  parallel_workers: 0
+  parallel_cpu_fraction: 0.6667
   plate_max_thickness: 10.0
   adjacency:
     search_distance: 5.0

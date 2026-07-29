@@ -5,14 +5,18 @@ GeoWeld Prep 是面向 CAE 的焊缝识别与几何创建桌面程序。本项�
 ## 已实现功能
 
 - STEP AP203/AP214/AP242 通过 Open CASCADE XDE 导入；
+- HyperMesh STEP 无损导入：组合嵌套装配实例位姿，显式读取全部形状表示和非流形拓扑，并回收未挂接到 XDE 产品标签的面、独立边和基准点；
+- 预览三角化按小特征尺寸自适应；失败面会单独重试并保留边界曲线，不再静默消失。每次导入在项目 `cache/import_diagnostics.json` 写入 STEP 实体、转换根、完整拓扑和回收数量；
 - 装配树、零件名称和颜色读取；
 - 稳定 Part UID 与 SHA-256 几何指纹，不依赖 OCCT 临时拓扑 ID；
 - 体积、面积、质心、包围盒、面数、边数和 Shape 有效性统计；
 - 每个零件的 BREP 缓存；
 - VTK 三维 CAD 预览、旋转/缩放/平移、拾取、隐藏、显示、孤立和透明；
+- 工程化工作台界面：可停靠的 Model Browser、Properties 与 Engineering Data 面板，五阶段流程状态条、模型/候选筛选、上下文菜单以及状态感知工具栏；
+- 常用快捷键：`Ctrl+F` 搜索模型、`H` 隐藏、`I` 孤立、`Shift+H` 全部显示、`F` 适应窗口、`Ctrl+R` 识别并建面、`Ctrl+E` 导出；
 - 前/后/左/右/顶/底/轴测视图、Fit All 和截图；
 - 项目目录、SQLite 状态、Action Log、阶段快照和断点重载；
-- 后台线程执行 STEP 导入、三角化和导出，GUI 主线程不执行大规模几何计算；
+- 后台任务执行 STEP 导入、三角化和导出；大型焊缝探测与建面使用独立进程并行占用多核，GUI 主线程不执行大规模几何计算；
 - 将源面与焊缝压印、分割并缝合为共享边拓扑，导出为单一完整 STEP；
 - OCCT STEP 重读、配置、UID、SQLite 和完整 V0 集成测试。
 - HyperMesh 2019 基础 STEP 导入验收脚本与验证记录；该验收不等同于焊缝功能完成。
@@ -49,11 +53,37 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup_portable.ps1 -Dev
 run_geoweld.cmd
 ```
 
+焊缝并行度由 `src/geoweld_prep/config/defaults.yaml` 中的
+`weld.parallel_workers` 和 `weld.parallel_cpu_fraction` 控制。默认工作进程数为 `0`，
+会按可用逻辑核心数的约 2/3 自动设置（例如 24 核使用 16 核）；设为 `1` 可强制串行，
+设为其他正整数可固定工作进程上限。CPU 比例默认是 `0.6667`，可在 `(0, 1]` 范围内
+调整。程序还会受实际任务数约束，并让小任务保持串行，避免进程启动和 BREP 重载开销
+抵消收益。
+
 测试：
 
 ```text
 run_tests.cmd
 ```
+
+首次制作供 Windows x64 离线电脑使用的运行环境压缩包（体积较大）：
+
+```text
+package_runtime.cmd
+```
+
+每次发布制作代码更新包（不包含 runtime，体积较小）：
+
+```text
+package_code.cmd
+```
+
+两个成品均写入 `dist`。runtime 使用 `.tar.gz` 格式，并在包内提供逐文件
+`SHA256SUMS.txt`；其中不含任何 ZIP（Python 标准库也会展开到 `runtime/python/Lib`）。
+离线电脑首次部署时，可用 `tar -xzf <runtime包名>.tar.gz` 解压 runtime，再把 code 包
+解压到 runtime 成品目录中的同一位置；以后只需解压新的 code 包并覆盖旧文件。依赖版本
+发生变化时才需要重新制作和部署 runtime。若需要覆盖已有同版本成品，在命令后追加
+`-Force`。
 
 ## 使用流程
 

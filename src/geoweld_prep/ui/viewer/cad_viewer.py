@@ -16,6 +16,7 @@ from vtkmodules.vtkCommonDataModel import (
     vtkPolyData,
     vtkPolyLine,
     vtkTriangle,
+    vtkVertex,
 )
 from vtkmodules.vtkIOImage import vtkPNGWriter
 from vtkmodules.vtkFiltersCore import vtkFeatureEdges, vtkPolyDataNormals
@@ -27,6 +28,11 @@ from vtkmodules.vtkRenderingCore import (
     vtkTextActor,
 )
 from vtkmodules.vtkRenderingCore import vtkWindowToImageFilter
+
+# VTK discovers its text renderer through module registration.  Importing only
+# vtkRenderingCore leaves vtkTextActor without a backend in the portable runtime
+# and can cause a native access violation when the topology legend is rendered.
+from vtkmodules import vtkRenderingFreeType as _vtkRenderingFreeType  # noqa: F401
 
 from geoweld_prep.geometry.tessellation import MeshData
 from geoweld_prep.ui.viewer.navigation import HyperMeshInteractorStyle
@@ -74,7 +80,7 @@ def seam_view_styles(mode: SeamViewMode) -> tuple[ActorStyle, ActorStyle]:
             ActorStyle("surface", 0.16, False, 0.0, 1.0),
             ActorStyle("surface", 0.24, False, 0.0, 1.0),
         )
-    return ActorStyle("surface", 1.0, False, 1.0, 1.0), weld_style
+    return ActorStyle("surface", 1.0, True, 1.0, 1.2), weld_style
 
 
 class CadViewer(QWidget):
@@ -120,55 +126,84 @@ class CadViewer(QWidget):
     def set_meshes(self, meshes: list[MeshData]) -> None:
         self.clear()
         for mesh in meshes:
-            points = vtkPoints()
-            for vertex in mesh.vertices:
-                points.InsertNextPoint(*vertex)
-            cells = vtkCellArray()
-            for indices in mesh.triangles:
-                triangle = vtkTriangle()
-                for position, vertex_index in enumerate(indices):
-                    triangle.GetPointIds().SetId(position, vertex_index)
-                cells.InsertNextCell(triangle)
-            polydata = vtkPolyData()
-            polydata.SetPoints(points)
-            polydata.SetPolys(cells)
-            normals = vtkPolyDataNormals()
-            normals.SetInputData(polydata)
-            normals.SetFeatureAngle(30.0)
-            normals.ConsistencyOn()
-            normals.AutoOrientNormalsOn()
-            normals.SplittingOn()
-            mapper = vtkPolyDataMapper()
-            mapper.SetInputConnection(normals.GetOutputPort())
-            actor = vtkActor()
-            actor.SetMapper(mapper)
-            display_color = tuple(channel / 255.0 for channel in mesh.color)
-            actor.GetProperty().SetColor(*display_color)
-            actor.GetProperty().EdgeVisibilityOff()
-            self.renderer.AddActor(actor)
-            feature_edges = vtkFeatureEdges()
-            feature_edges.SetInputData(polydata)
-            feature_edges.BoundaryEdgesOn()
-            feature_edges.FeatureEdgesOn()
-            feature_edges.NonManifoldEdgesOn()
-            feature_edges.ManifoldEdgesOff()
-            feature_edges.SetFeatureAngle(30.0)
-            edge_mapper = vtkPolyDataMapper()
-            edge_mapper.SetInputConnection(feature_edges.GetOutputPort())
-            edge_actor = vtkActor()
-            edge_actor.SetMapper(edge_mapper)
-            edge_actor.GetProperty().SetColor(0.72, 0.78, 0.86)
-            edge_actor.GetProperty().SetLineWidth(1.0)
-            edge_actor.SetVisibility(False)
-            self.renderer.AddActor(edge_actor)
-            self.actors[mesh.part_uid] = actor
-            self.edge_actors[mesh.part_uid] = edge_actor
-            self.edge_enabled[mesh.part_uid] = False
-            self.actor_uids[id(actor)] = mesh.part_uid
-            self.actor_uids[id(edge_actor)] = mesh.part_uid
-            self.actor_colors[mesh.part_uid] = display_color
+            self._add_mesh(mesh)
         self.renderer.ResetCamera()
         self.set_view("iso")
+
+    def _add_mesh(self, mesh: MeshData) -> None:
+        points = vtkPoints()
+        for vertex in mesh.vertices:
+            points.InsertNextPoint(*vertex)
+        cells = vtkCellArray()
+        for indices in mesh.triangles:
+            triangle = vtkTriangle()
+            for position, vertex_index in enumerate(indices):
+                triangle.GetPointIds().SetId(position, vertex_index)
+            cells.InsertNextCell(triangle)
+        line_cells = vtkCellArray()
+        for indices in mesh.lines:
+            polyline = vtkPolyLine()
+            polyline.GetPointIds().SetNumberOfIds(len(indices))
+            for position, vertex_index in enumerate(indices):
+                polyline.GetPointIds().SetId(position, vertex_index)
+            line_cells.InsertNextCell(polyline)
+        point_cells = vtkCellArray()
+        for vertex_index in mesh.points:
+            vertex = vtkVertex()
+            vertex.GetPointIds().SetId(0, vertex_index)
+            point_cells.InsertNextCell(vertex)
+        polydata = vtkPolyData()
+        polydata.SetPoints(points)
+        polydata.SetPolys(cells)
+        polydata.SetLines(line_cells)
+        polydata.SetVerts(point_cells)
+        normals = vtkPolyDataNormals()
+        normals.SetInputData(polydata)
+        normals.SetFeatureAngle(30.0)
+        normals.ConsistencyOn()
+        normals.AutoOrientNormalsOn()
+        normals.SplittingOn()
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputConnection(normals.GetOutputPort())
+        actor = vtkActor()
+        actor.SetMapper(mapper)
+        display_color = tuple(channel / 255.0 for channel in mesh.color)
+        actor.GetProperty().SetColor(*display_color)
+        actor.GetProperty().SetLineWidth(1.5)
+        actor.GetProperty().SetPointSize(5.0)
+        actor.GetProperty().EdgeVisibilityOff()
+        self.renderer.AddActor(actor)
+        feature_edges = vtkFeatureEdges()
+        feature_edges.SetInputData(polydata)
+        feature_edges.BoundaryEdgesOn()
+        feature_edges.FeatureEdgesOn()
+        feature_edges.NonManifoldEdgesOn()
+        feature_edges.ManifoldEdgesOff()
+        feature_edges.SetFeatureAngle(30.0)
+        edge_mapper = vtkPolyDataMapper()
+        edge_mapper.SetInputConnection(feature_edges.GetOutputPort())
+        edge_actor = vtkActor()
+        edge_actor.SetMapper(edge_mapper)
+        edge_actor.GetProperty().SetColor(0.08, 0.11, 0.14)
+        edge_actor.GetProperty().SetLineWidth(1.2)
+        edge_actor.SetVisibility(True)
+        self.renderer.AddActor(edge_actor)
+        self.actors[mesh.part_uid] = actor
+        self.edge_actors[mesh.part_uid] = edge_actor
+        self.edge_enabled[mesh.part_uid] = True
+        self.actor_uids[id(actor)] = mesh.part_uid
+        self.actor_uids[id(edge_actor)] = mesh.part_uid
+        self.actor_colors[mesh.part_uid] = display_color
+
+    def replace_weld_meshes(self, meshes: list[MeshData]) -> None:
+        """Replace SEAM actors without rebuilding unchanged source geometry."""
+        self.remove_meshes(list(self.weld_uids), render=False)
+        for mesh in meshes:
+            existing = mesh.part_uid in self.actors
+            if existing:
+                self.remove_meshes([mesh.part_uid], render=False)
+            self._add_mesh(mesh)
+        self.render()
 
     def clear_topology_view(self, *, render: bool = True) -> None:
         for actor in self.topology_actors:
@@ -250,7 +285,7 @@ class CadViewer(QWidget):
         if self.selected_uid in self.actors:
             previous = self.actors[self.selected_uid]
             previous.GetProperty().SetColor(*self.actor_colors[self.selected_uid])
-            self.edge_actors[self.selected_uid].GetProperty().SetColor(0.72, 0.78, 0.86)
+            self.edge_actors[self.selected_uid].GetProperty().SetColor(0.08, 0.11, 0.14)
         self.selected_uid = uid
         if uid in self.actors:
             actor = self.actors[uid]
@@ -267,7 +302,7 @@ class CadViewer(QWidget):
                 self.edge_actors[uid].SetVisibility(visible and self.edge_enabled[uid])
         self.render()
 
-    def remove_meshes(self, uids: list[str]) -> None:
+    def remove_meshes(self, uids: list[str], *, render: bool = True) -> None:
         """Remove preview actors without rebuilding unaffected source geometry."""
         for uid in uids:
             actor = self.actors.pop(uid, None)
@@ -283,7 +318,8 @@ class CadViewer(QWidget):
             self.weld_uids.discard(uid)
             if self.selected_uid == uid:
                 self.selected_uid = None
-        self.render()
+        if render:
+            self.render()
 
     def isolate(self, uids: list[str]) -> None:
         selected = set(uids)
@@ -319,7 +355,7 @@ class CadViewer(QWidget):
         actor.SetPickable(style.opacity > 0.0)
         edge_properties = edge_actor.GetProperty()
         edge_properties.SetOpacity(style.edge_opacity)
-        edge_properties.SetColor(0.72, 0.78, 0.86)
+        edge_properties.SetColor(0.08, 0.11, 0.14)
         edge_properties.SetLineWidth(style.line_width)
         edge_actor.SetVisibility(style.edges and bool(actor.GetVisibility()))
         edge_actor.SetPickable(style.edges)

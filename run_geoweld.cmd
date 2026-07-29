@@ -7,6 +7,6 @@ if not exist "%PYTHON%" (
   echo Run scripts\setup_portable.ps1 first.
   exit /b 1
 )
-set "PYTHONPATH=%ROOT%src"
-"%PYTHON%" -m geoweld_prep.app %*
+set "GEOWELD_SOURCE=%ROOT%src"
+"%PYTHON%" "%ROOT%geoweld_launcher.py" %*
 

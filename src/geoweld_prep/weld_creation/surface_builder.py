@@ -293,3 +293,19 @@ def build_weld_surface(
         warning_codes=warnings,
     )
     return record, shape
+
+
+def build_weld_surface_cache_only(
+    candidate: WeldCandidate,
+    cache_dir: Path,
+    quality_config: GeometryQualityConfig,
+    connected_part_names: tuple[str, str] | None = None,
+) -> tuple[WeldSurfaceRecord | None, str]:
+    """Process-safe build entry point that returns metadata instead of an OCC shape."""
+    try:
+        record, _shape = build_weld_surface(
+            candidate, cache_dir, quality_config, connected_part_names
+        )
+        return record, ""
+    except Exception as exc:
+        return None, str(exc)

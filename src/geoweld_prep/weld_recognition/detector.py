@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
+import re
+import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 
-from OCP.BRep import BRep_Tool
+from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex, BRepBuilderAPI_Transform
@@ -18,7 +23,7 @@ from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
 from OCP.GeomAbs import GeomAbs_Line, GeomAbs_Plane
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
 from OCP.TopExp import TopExp_Explorer
-from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Shape
+from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec
 
 from geoweld_prep.config.schemas import WeldConfig
@@ -32,6 +37,14 @@ from geoweld_prep.geometry.adjacency import (
     interval_overlap,
 )
 from geoweld_prep.geometry.step_io import ShapeStore
+from geoweld_prep.utils.parallel import worker_count
+
+
+_NATIVE_PARALLEL = False
+LOGGER = logging.getLogger("geoweld_prep.weld_recognition.detector")
+_THICKNESS_PATTERN = re.compile(
+    r"(?:^|[_-])T(?P<value>\d+(?:[Pp.]\d+)?)(?:[_-]|$)", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +61,43 @@ class ProjectedStrip:
     closed: bool
     length: float
     normal_angle: float
+
+
+def _nominal_thickness(part: PartRecord) -> float:
+    match = _THICKNESS_PATTERN.search(part.source_name)
+    if match is None:
+        return 0.0
+    value = float(match.group("value").replace("p", ".").replace("P", "."))
+    return value if 0.0 < value <= 200.0 else 0.0
+
+
+def _thickness_gap_allowance(first: PartRecord, second: PartRecord) -> float:
+    return (_nominal_thickness(first) + _nominal_thickness(second)) * 0.5
+
+
+def _pair_search_distance(
+    first: PartRecord, second: PartRecord, config: WeldConfig
+) -> float:
+    base = max(
+        config.adjacency.search_distance,
+        config.tee.max_gap,
+        config.butt.max_gap,
+        config.lap.max_gap,
+    )
+    return base + _thickness_gap_allowance(first, second)
+
+
+def _pair_config(
+    first: PartRecord, second: PartRecord, config: WeldConfig
+) -> tuple[WeldConfig, float]:
+    allowance = _thickness_gap_allowance(first, second)
+    if allowance <= 0.0:
+        return config, 0.0
+    adjusted = config.model_copy(deep=True)
+    adjusted.tee.max_gap += allowance
+    adjusted.butt.max_gap += allowance
+    adjusted.lap.max_gap += allowance
+    return adjusted, allowance
 
 
 def _axis_lengths(bbox: BoundingBox) -> tuple[float, float, float]:
@@ -114,8 +164,116 @@ def _shape_edges(shape: TopoDS_Shape) -> list[TopoDS_Shape]:
     return edges
 
 
+def _edge_compound(edges: list[TopoDS_Shape]) -> TopoDS_Compound:
+    compound = TopoDS_Compound()
+    builder = BRep_Builder()
+    builder.MakeCompound(compound)
+    for edge in edges:
+        builder.Add(compound, edge)
+    return compound
+
+
+def _shape_compound(shapes: list[TopoDS_Shape]) -> TopoDS_Compound:
+    compound = TopoDS_Compound()
+    builder = BRep_Builder()
+    builder.MakeCompound(compound)
+    for shape in shapes:
+        builder.Add(compound, shape)
+    return compound
+
+
 def _vector(point: gp_Pnt) -> Vector3:
     return (float(point.X()), float(point.Y()), float(point.Z()))
+
+
+def _perform_distance(calculator: BRepExtrema_DistShapeShape) -> None:
+    calculator.SetMultiThread(_NATIVE_PARALLEL)
+    calculator.Perform()
+
+
+def _distance_between_shapes(
+    first: TopoDS_Shape, second: TopoDS_Shape
+) -> tuple[float, Vector3, Vector3] | None:
+    try:
+        calculator = BRepExtrema_DistShapeShape(first, second)
+        _perform_distance(calculator)
+        if not calculator.IsDone() or calculator.NbSolution() == 0:
+            return None
+        return (
+            float(calculator.Value()),
+            _vector(calculator.PointOnShape1(1)),
+            _vector(calculator.PointOnShape2(1)),
+        )
+    except (RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _bbox_distance_points(
+    first: BoundingBox, second: BoundingBox
+) -> tuple[float, Vector3, Vector3]:
+    first_point: list[float] = []
+    second_point: list[float] = []
+    for axis in range(3):
+        first_min, first_max = first[axis], first[axis + 3]
+        second_min, second_max = second[axis], second[axis + 3]
+        if first_max < second_min:
+            first_value, second_value = first_max, second_min
+        elif second_max < first_min:
+            first_value, second_value = first_min, second_max
+        else:
+            shared = (max(first_min, second_min) + min(first_max, second_max)) * 0.5
+            first_value = second_value = shared
+        first_point.append(first_value)
+        second_point.append(second_value)
+    first_vector = tuple(first_point)
+    second_vector = tuple(second_point)
+    return (
+        math.dist(first_vector, second_vector),
+        first_vector,
+        second_vector,
+    )  # type: ignore[return-value]
+
+
+def _robust_pair_distance(
+    first: PartRecord,
+    second: PartRecord,
+    first_shape: TopoDS_Shape,
+    second_shape: TopoDS_Shape,
+    shape_store: ShapeStore,
+) -> tuple[float, Vector3, Vector3, str]:
+    try:
+        distance, first_point, second_point = exact_shape_distance(
+            first.uid, second.uid, shape_store, multi_thread=_NATIVE_PARALLEL
+        )
+        return distance, first_point, second_point, "exact_shape"
+    except (RuntimeError, TypeError, ValueError):
+        pass
+    for mode, first_items, second_items in (
+        ("face_compound", _shape_faces(first_shape), _shape_faces(second_shape)),
+        ("edge_compound", _shape_edges(first_shape), _shape_edges(second_shape)),
+    ):
+        if not first_items or not second_items:
+            continue
+        result = _distance_between_shapes(
+            _shape_compound(list(first_items)), _shape_compound(list(second_items))
+        )
+        if result is not None:
+            return (*result, mode)
+    return (*_bbox_distance_points(first.bbox, second.bbox), "bounding_box")
+
+
+def _record_distance_mode(
+    result: tuple[PartRelation, WeldCandidate] | None,
+    mode: str,
+    thickness_allowance: float = 0.0,
+) -> tuple[PartRelation, WeldCandidate] | None:
+    if result is not None:
+        result[0].evidence["distance_mode"] = mode
+        result[1].evidence["distance_mode"] = mode
+        if thickness_allowance > 0.0:
+            result[0].evidence["thickness_gap_allowance"] = thickness_allowance
+            result[1].evidence["thickness_gap_allowance"] = thickness_allowance
+    return result
 
 
 def _edge_length(edge: TopoDS_Shape) -> float:
@@ -147,8 +305,11 @@ def _nearest_face(point: Vector3, shape: TopoDS_Shape) -> TopoDS_Face | None:
     vertex = BRepBuilderAPI_MakeVertex(gp_Pnt(*point)).Vertex()
     best: tuple[float, TopoDS_Face] | None = None
     for face in _shape_faces(shape):
-        calculator = BRepExtrema_DistShapeShape(vertex, face)
-        calculator.Perform()
+        try:
+            calculator = BRepExtrema_DistShapeShape(vertex, face)
+            _perform_distance(calculator)
+        except (RuntimeError, TypeError):
+            continue
         if not calculator.IsDone() or calculator.NbSolution() == 0:
             continue
         item = (float(calculator.Value()), face)
@@ -158,21 +319,24 @@ def _nearest_face(point: Vector3, shape: TopoDS_Shape) -> TopoDS_Face | None:
 
 
 def _face_normal(face: TopoDS_Face, point: Vector3 | None = None) -> Vector3 | None:
-    adaptor = BRepAdaptor_Surface(face)
-    if point is None:
-        u_min, u_max, v_min, v_max = BRepTools.UVBounds_s(face)
-        u = (float(u_min) + float(u_max)) * 0.5
-        v = (float(v_min) + float(v_max)) * 0.5
-    else:
-        projector = GeomAPI_ProjectPointOnSurf(gp_Pnt(*point), BRep_Tool.Surface_s(face))
-        if not projector.IsDone() or projector.NbPoints() == 0:
+    try:
+        adaptor = BRepAdaptor_Surface(face)
+        if point is None:
+            u_min, u_max, v_min, v_max = BRepTools.UVBounds_s(face)
+            u = (float(u_min) + float(u_max)) * 0.5
+            v = (float(v_min) + float(v_max)) * 0.5
+        else:
+            projector = GeomAPI_ProjectPointOnSurf(gp_Pnt(*point), BRep_Tool.Surface_s(face))
+            if not projector.IsDone() or projector.NbPoints() == 0:
+                return None
+            u, v = projector.LowerDistanceParameters()
+        properties = BRepLProp_SLProps(adaptor, float(u), float(v), 1, 1e-7)
+        if not properties.IsNormalDefined():
             return None
-        u, v = projector.LowerDistanceParameters()
-    properties = BRepLProp_SLProps(adaptor, float(u), float(v), 1, 1e-7)
-    if not properties.IsNormalDefined():
+        normal = properties.Normal()
+        return (float(normal.X()), float(normal.Y()), float(normal.Z()))
+    except (RuntimeError, TypeError, ValueError):
         return None
-    normal = properties.Normal()
-    return (float(normal.X()), float(normal.Y()), float(normal.Z()))
 
 
 def _normal_angle(first: Vector3 | None, second: Vector3 | None) -> float:
@@ -185,56 +349,205 @@ def _normal_angle(first: Vector3 | None, second: Vector3 | None) -> float:
     return math.degrees(math.acos(cosine))
 
 
+def _project_point_to_underlying_surface(
+    point: Vector3, face: TopoDS_Face
+) -> tuple[float, Vector3, TopoDS_Face, bool] | None:
+    """Project without relying on defective STEP trimming wires."""
+    try:
+        projector = GeomAPI_ProjectPointOnSurf(
+            gp_Pnt(*point), BRep_Tool.Surface_s(face)
+        )
+        if not projector.IsDone() or projector.NbPoints() == 0:
+            return None
+        u, v = projector.LowerDistanceParameters()
+        u_min, u_max, v_min, v_max = BRepTools.UVBounds_s(face)
+        u_margin = max(abs(float(u_max) - float(u_min)) * 1e-6, 1e-8)
+        v_margin = max(abs(float(v_max) - float(v_min)) * 1e-6, 1e-8)
+        if not (
+            float(u_min) - u_margin <= float(u) <= float(u_max) + u_margin
+            and float(v_min) - v_margin <= float(v) <= float(v_max) + v_margin
+        ):
+            return None
+        return (
+            float(projector.LowerDistance()),
+            _vector(projector.NearestPoint()),
+            face,
+            True,
+        )
+    except (RuntimeError, TypeError, ValueError):
+        return None
+
+
 def _project_point(
     point: Vector3, target: TopoDS_Shape
 ) -> tuple[float, Vector3, TopoDS_Face | None, bool] | None:
     vertex = BRepBuilderAPI_MakeVertex(gp_Pnt(*point)).Vertex()
-    calculator = BRepExtrema_DistShapeShape(vertex, target)
-    calculator.Perform()
-    if not calculator.IsDone() or calculator.NbSolution() == 0:
+    try:
+        calculator = BRepExtrema_DistShapeShape(vertex, target)
+        _perform_distance(calculator)
+        if calculator.IsDone() and calculator.NbSolution() > 0:
+            projected = _vector(calculator.PointOnShape2(1))
+            support = calculator.SupportOnShape2(1)
+            in_face = support.ShapeType() == TopAbs_FACE
+            face = TopoDS.Face_s(support) if in_face else _nearest_face(projected, target)
+            return float(calculator.Value()), projected, face, in_face
+    except (RuntimeError, TypeError, ValueError):
+        pass
+
+    # HyperMesh accepts overlapping/self-intersecting trimming wires that can
+    # make an OCCT extrema query fail for the complete shell. Query each face
+    # independently so one problematic face does not hide every usable face.
+    best: tuple[float, Vector3, TopoDS_Face | None, bool] | None = None
+    for face in _shape_faces(target):
+        face_result = _distance_between_shapes(vertex, face)
+        if face_result is not None:
+            distance, _source_point, projected = face_result
+            item = (distance, projected, face, True)
+        else:
+            item = _project_point_to_underlying_surface(point, face)
+            if item is None:
+                continue
+        if best is None or item[0] < best[0]:
+            best = item
+    if best is not None:
+        return best
+    edges = _shape_edges(target)
+    if edges:
+        edge_result = _distance_between_shapes(vertex, _edge_compound(edges))
+        if edge_result is not None:
+            distance, _source_point, projected = edge_result
+            return distance, projected, _nearest_face(projected, target), False
+    return None
+
+
+def _project_endpoint_to_feature_edge(
+    point: Vector3, target_edges: TopoDS_Shape, max_gap: float
+) -> tuple[float, Vector3] | None:
+    """Snap a path endpoint to a nearby target B-Rep edge when one exists."""
+    vertex = BRepBuilderAPI_MakeVertex(gp_Pnt(*point)).Vertex()
+    result = _distance_between_shapes(vertex, target_edges)
+    if result is None or result[0] > max_gap + 1e-6:
         return None
-    projected = _vector(calculator.PointOnShape2(1))
-    support = calculator.SupportOnShape2(1)
-    in_face = support.ShapeType() == TopAbs_FACE
-    face = TopoDS.Face_s(support) if in_face else _nearest_face(projected, target)
-    return float(calculator.Value()), projected, face, in_face
+    return result[0], result[2]
 
 
 def _project_edge(
     edge: TopoDS_Shape,
     source: TopoDS_Shape,
     target: TopoDS_Shape,
+    target_edges: TopoDS_Shape,
     max_gap: float,
     tee_angle_min: float,
-) -> ProjectedStrip | None:
+) -> list[ProjectedStrip]:
+    # One cheap edge-to-shape query avoids dozens of point projections for the
+    # overwhelming majority of remote feature edges on production models.
+    edge_distance = _distance_between_shapes(edge, target)
+    if edge_distance is None:
+        target_faces = _shape_faces(target)
+        if target_faces:
+            edge_distance = _distance_between_shapes(
+                edge, _shape_compound(list(target_faces))
+            )
+    if edge_distance is None:
+        edge_distance = _distance_between_shapes(edge, target_edges)
+    if edge_distance is not None and edge_distance[0] > max_gap + 1e-6:
+        return []
     source_points, closed, length = _sample_edge(edge)
     projected = [_project_point(point, target) for point in source_points]
-    if any(item is None for item in projected):
-        return None
-    results = [item for item in projected if item is not None]
-    if max(item[0] for item in results) > max_gap + 1e-6:
-        return None
-    midpoint = len(source_points) // 2
-    source_face = _nearest_face(source_points[midpoint], source)
-    target_face = results[midpoint][2]
-    angle = _normal_angle(
-        None if source_face is None else _face_normal(source_face, source_points[midpoint]),
-        None if target_face is None else _face_normal(target_face, results[midpoint][1]),
-    )
-    # End points often land on a trimming edge. Interior support proves a face
-    # projection for lap boundaries. A generalized T may legitimately project
-    # onto a seam or free edge (cylinder fin and hole/tube cases), so its local
-    # perpendicular normals are the stronger discriminator.
-    in_face_count = sum(item[3] for item in results)
-    if in_face_count < max(1, len(results) // 2) and angle < tee_angle_min:
-        return None
-    return ProjectedStrip(
-        source_points,
-        [item[1] for item in results],
-        closed,
-        length,
-        angle,
-    )
+    valid = [
+        item is not None and item[0] <= max_gap + 1e-6
+        for item in projected
+    ]
+    # A weld can occupy only part of a long trimming edge. The old all-or-none
+    # test rejected the whole feature as soon as one sampled point was remote.
+    runs: list[list[int]] = []
+    current: list[int] = []
+    for index, is_valid in enumerate(valid):
+        if is_valid:
+            current.append(index)
+        elif current:
+            runs.append(current)
+            current = []
+    if current:
+        runs.append(current)
+    if closed and len(runs) > 1 and valid[0] and valid[-1]:
+        runs[0] = runs[-1] + runs[0]
+        runs.pop()
+
+    strips: list[ProjectedStrip] = []
+    for run in runs:
+        if len(run) < 2:
+            continue
+        run_source = [source_points[index] for index in run]
+        results = [projected[index] for index in run]
+        typed_results = [item for item in results if item is not None]
+        run_closed = closed and len(run) == len(source_points)
+        if not run_closed:
+            for result_index, source_index in ((0, run[0]), (-1, run[-1])):
+                snapped = _project_endpoint_to_feature_edge(
+                    source_points[source_index], target_edges, max_gap
+                )
+                if snapped is None:
+                    continue
+                snap_distance, target_point = snapped
+                typed_results[result_index] = (
+                    snap_distance,
+                    target_point,
+                    _nearest_face(target_point, target),
+                    False,
+                )
+        midpoint = len(run_source) // 2
+        source_face = _nearest_face(run_source[midpoint], source)
+        target_face = typed_results[midpoint][2]
+        source_normal = (
+            None
+            if source_face is None
+            else _face_normal(source_face, run_source[midpoint])
+        )
+        target_normal = (
+            None
+            if target_face is None
+            else _face_normal(target_face, typed_results[midpoint][1])
+        )
+        angle = _normal_angle(source_normal, target_normal)
+        # A lap/edge weld commonly projects onto the trimming edge of the
+        # opposite plate, so OCCT reports EDGE support rather than FACE support.
+        # Accept it when the gap is mainly through plate thickness. Coplanar
+        # lateral edge gaps remain the responsibility of the butt-weld path.
+        in_face_count = sum(item[3] for item in typed_results)
+        gap_vector = tuple(
+            target_value - source_value
+            for source_value, target_value in zip(
+                run_source[midpoint], typed_results[midpoint][1], strict=True
+            )
+        )
+        gap_length = math.sqrt(sum(value * value for value in gap_vector))
+        normal_gap_ratio = (
+            0.0
+            if source_normal is None or gap_length <= 1e-9
+            else abs(_dot_vector(gap_vector, source_normal)) / gap_length
+        )
+        if (
+            in_face_count < max(1, len(typed_results) // 2)
+            and angle < tee_angle_min
+            and normal_gap_ratio < 0.5
+        ):
+            continue
+        run_length = (
+            length
+            if run_closed
+            else sum(math.dist(a, b) for a, b in zip(run_source, run_source[1:]))
+        )
+        strips.append(
+            ProjectedStrip(
+                run_source,
+                [item[1] for item in typed_results],
+                run_closed,
+                run_length,
+                angle,
+            )
+        )
+    return strips
 
 
 def _strip_payload(strip: ProjectedStrip) -> dict[str, object]:
@@ -256,15 +569,51 @@ def _representative_path(strips: list[ProjectedStrip]) -> list[Vector3]:
 
 def _deduplicate_strips(strips: list[ProjectedStrip]) -> list[ProjectedStrip]:
     unique: dict[tuple[object, ...], ProjectedStrip] = {}
-    for strip in strips:
+    bounds_by_key: dict[tuple[object, ...], tuple[float, ...]] = {}
+    for strip in sorted(strips, key=lambda item: item.length, reverse=True):
         points = strip.source_points + strip.target_points
-        bounds = tuple(
-            round(reducer(point[axis] for point in points), 5)
+        raw_bounds = tuple(
+            reducer(point[axis] for point in points)
             for axis in range(3)
             for reducer in (min, max)
         )
-        key = (strip.closed, round(strip.length, 5), *bounds)
-        unique.setdefault(key, strip)
+        bounds = tuple(round(value, 5) for value in raw_bounds)
+        # Reciprocal source->target and target->source projection describes the
+        # same physical seam. Their sampled lengths can differ slightly on
+        # curved/trimmed geometry, while the combined spatial bounds coincide.
+        key = (strip.closed, *bounds)
+        if key in unique:
+            continue
+        spans = [raw_bounds[axis * 2 + 1] - raw_bounds[axis * 2] for axis in range(3)]
+        path_axis = max(range(3), key=spans.__getitem__)
+        reciprocal = False
+        for prior_key, prior_bounds in bounds_by_key.items():
+            if prior_key[0] != strip.closed:
+                continue
+            prior_spans = [
+                prior_bounds[axis * 2 + 1] - prior_bounds[axis * 2]
+                for axis in range(3)
+            ]
+            prior_axis = max(range(3), key=prior_spans.__getitem__)
+            if path_axis != prior_axis:
+                continue
+            overlap = interval_overlap(
+                (raw_bounds[path_axis * 2], raw_bounds[path_axis * 2 + 1]),
+                (prior_bounds[path_axis * 2], prior_bounds[path_axis * 2 + 1]),
+            )
+            if overlap < 0.8 * min(spans[path_axis], prior_spans[path_axis]):
+                continue
+            if all(
+                abs(raw_bounds[axis * 2] - prior_bounds[axis * 2]) <= 1e-5
+                and abs(raw_bounds[axis * 2 + 1] - prior_bounds[axis * 2 + 1]) <= 1e-5
+                for axis in range(3)
+                if axis != path_axis
+            ):
+                reciprocal = True
+                break
+        if not reciprocal:
+            unique[key] = strip
+            bounds_by_key[key] = raw_bounds
     return list(unique.values())
 
 
@@ -400,6 +749,7 @@ def _planar_overlap_candidate(
     transform.SetTranslation(gp_Vec(*translation))
     moved_second = BRepBuilderAPI_Transform(second_face, transform, True).Shape()
     operation = BRepAlgoAPI_Common(first_face, moved_second)
+    operation.SetRunParallel(_NATIVE_PARALLEL)
     operation.Build()
     if not operation.IsDone():
         return None
@@ -492,14 +842,24 @@ def _projected_boundary_candidate(
     config: WeldConfig,
 ) -> tuple[PartRelation, WeldCandidate] | None:
     max_gap = max(config.tee.max_gap, config.lap.max_gap)
+    if distance > max_gap + 1e-6:
+        return None
     strips: list[ProjectedStrip] = []
     for source, target in ((first_shape, second_shape), (second_shape, first_shape)):
-        for edge in _shape_edges(source):
-            strip = _project_edge(
-                edge, source, target, max_gap, config.tee.normal_angle_min
-            )
-            if strip is not None:
-                strips.append(strip)
+        source_edges = _shape_edges(source)
+        target_edges = _edge_compound(_shape_edges(target))
+        for edge in source_edges:
+            try:
+                strips.extend(_project_edge(
+                    edge,
+                    source,
+                    target,
+                    target_edges,
+                    max_gap,
+                    config.tee.normal_angle_min,
+                ))
+            except (RuntimeError, TypeError, ValueError):
+                continue
     strips = _deduplicate_strips(strips)
     tee_strips = [
         strip
@@ -840,23 +1200,22 @@ def _lap_candidate(
     return relation, candidate
 
 
-def detect_weld_candidates(
-    parts: list[PartRecord], shape_store: ShapeStore, config: WeldConfig
-) -> tuple[list[PartRelation], list[WeldCandidate]]:
-    """Detect weld candidates from projected B-Rep boundaries and plate fallbacks."""
-    relations: list[PartRelation] = []
-    candidates: list[WeldCandidate] = []
-    for first, second in candidate_part_pairs(parts, config.adjacency.search_distance):
-        first_frame = _plate_frame(first, config.plate_max_thickness)
-        second_frame = _plate_frame(second, config.plate_max_thickness)
-        distance, closest_first, closest_second = exact_shape_distance(
-            first.uid, second.uid, shape_store
-        )
-        result: tuple[PartRelation, WeldCandidate] | None
-        first_shape = shape_store.get(first.uid)
-        second_shape = shape_store.get(second.uid)
-        result = None
-        if first.shape_type == "shell" and second.shape_type == "shell":
+def _detect_pair(
+    pair: tuple[PartRecord, PartRecord], shape_store: ShapeStore, config: WeldConfig
+) -> tuple[PartRelation, WeldCandidate] | None:
+    first, second = pair
+    config, thickness_allowance = _pair_config(first, second, config)
+    first_frame = _plate_frame(first, config.plate_max_thickness)
+    second_frame = _plate_frame(second, config.plate_max_thickness)
+    first_shape = shape_store.get(first.uid)
+    second_shape = shape_store.get(second.uid)
+    distance, closest_first, closest_second, distance_mode = _robust_pair_distance(
+        first, second, first_shape, second_shape, shape_store
+    )
+    result: tuple[PartRelation, WeldCandidate] | None = None
+    projected_attempted = False
+    if first.shape_type == "shell" and second.shape_type == "shell":
+        try:
             result = _planar_overlap_candidate(
                 first,
                 second,
@@ -866,54 +1225,203 @@ def detect_weld_candidates(
                 closest_first,
                 closest_second,
                 config,
-            ) or _projected_boundary_candidate(
-                first,
-                second,
-                first_shape,
-                second_shape,
-                distance,
-                closest_first,
-                closest_second,
-                config,
             )
+        except (RuntimeError, TypeError, ValueError):
+            result = None
+        result = result or _projected_boundary_candidate(
+            first,
+            second,
+            first_shape,
+            second_shape,
+            distance,
+            closest_first,
+            closest_second,
+            config,
+        )
         if result is not None:
-            relation, candidate = result
-            relations.append(relation)
-            candidates.append(candidate)
-            continue
-        if first_frame is None or second_frame is None:
-            continue
-        if first_frame.normal_axis != second_frame.normal_axis:
-            result = _tee_candidate(
-                first,
-                second,
-                first_frame,
-                second_frame,
-                distance,
-                closest_first,
-                closest_second,
-                config,
-            )
-        else:
-            result = _lap_candidate(
-                first,
-                second,
-                first_frame,
-                distance,
-                closest_first,
-                closest_second,
-                config,
-            ) or _butt_candidate(
-                first,
-                second,
-                first_frame,
-                distance,
-                closest_first,
-                closest_second,
-                config,
-            )
-        if result is not None:
-            relation, candidate = result
-            relations.append(relation)
-            candidates.append(candidate)
-    return relations, candidates
+            return _record_distance_mode(result, distance_mode, thickness_allowance)
+        projected_attempted = True
+    if first_frame is None or second_frame is None:
+        if projected_attempted:
+            return None
+        return _record_distance_mode(_projected_boundary_candidate(
+            first,
+            second,
+            first_shape,
+            second_shape,
+            distance,
+            closest_first,
+            closest_second,
+            config,
+        ), distance_mode, thickness_allowance)
+    if first_frame.normal_axis != second_frame.normal_axis:
+        result = _tee_candidate(
+            first,
+            second,
+            first_frame,
+            second_frame,
+            distance,
+            closest_first,
+            closest_second,
+            config,
+        )
+    else:
+        result = _lap_candidate(
+            first,
+            second,
+            first_frame,
+            distance,
+            closest_first,
+            closest_second,
+            config,
+        ) or _butt_candidate(
+            first,
+            second,
+            first_frame,
+            distance,
+            closest_first,
+            closest_second,
+            config,
+        )
+    if result is not None:
+        return _record_distance_mode(result, distance_mode, thickness_allowance)
+    # Rotated, curved and locally featured solids are not reliably described by
+    # an axis-aligned thin-box frame. Reuse the topology path as a general
+    # fallback so those common automotive parts are not silently ignored.
+    if projected_attempted:
+        return None
+    return _record_distance_mode(_projected_boundary_candidate(
+            first,
+            second,
+            first_shape,
+            second_shape,
+            distance,
+            closest_first,
+            closest_second,
+            config,
+        ), distance_mode, thickness_allowance)
+
+
+def _detect_pair_safe(
+    pair: tuple[PartRecord, PartRecord], shape_store: ShapeStore, config: WeldConfig
+) -> tuple[PartRelation, WeldCandidate] | None:
+    try:
+        return _detect_pair(pair, shape_store, config)
+    except Exception:
+        LOGGER.exception("Skipping failed weld pair %s / %s", pair[0].uid, pair[1].uid)
+        return None
+
+
+def _load_pair_shapes(
+    pairs: list[tuple[PartRecord, PartRecord]],
+) -> ShapeStore:
+    """Load the read-only BREP subset needed by one worker process."""
+    store = ShapeStore()
+    for part in {part.uid: part for pair in pairs for part in pair}.values():
+        shape = TopoDS_Shape()
+        builder = BRep_Builder()
+        if not BRepTools.Read_s(shape, part.working_shape_ref, builder):
+            raise RuntimeError(f"Cannot load BREP cache for parallel detection: {part.uid}")
+        store.add(part.uid, shape)
+    return store
+
+
+def _detect_pair_batch(
+    batch: list[tuple[int, tuple[PartRecord, PartRecord]]], config: WeldConfig
+) -> list[tuple[int, tuple[PartRelation, WeldCandidate] | None]]:
+    store = _load_pair_shapes([pair for _index, pair in batch])
+    return [(index, _detect_pair_safe(pair, store, config)) for index, pair in batch]
+
+
+def _pair_work(pair: tuple[PartRecord, PartRecord]) -> int:
+    first, second = pair
+    if first.shape_type != "shell" or second.shape_type != "shell":
+        return 1
+    return max(1, first.edge_count + 1) * max(1, second.edge_count + 1)
+
+
+def _balanced_pair_batches(
+    pairs: list[tuple[PartRecord, PartRecord]], count: int
+) -> list[list[tuple[int, tuple[PartRecord, PartRecord]]]]:
+    """Distribute expensive geometry pairs using longest-work-first balancing."""
+    bins: list[list[tuple[int, tuple[PartRecord, PartRecord]]]] = [
+        [] for _index in range(count)
+    ]
+    loads = [0] * count
+    indexed = sorted(
+        enumerate(pairs), key=lambda item: (-_pair_work(item[1]), item[0])
+    )
+    for index, pair in indexed:
+        target = min(range(count), key=lambda bin_index: (loads[bin_index], bin_index))
+        bins[target].append((index, pair))
+        loads[target] += _pair_work(pair)
+    return [batch for batch in bins if batch]
+
+
+def detect_weld_candidates(
+    parts: list[PartRecord], shape_store: ShapeStore, config: WeldConfig
+) -> tuple[list[PartRelation], list[WeldCandidate]]:
+    """Detect weld candidates in parallel while retaining deterministic ordering."""
+    started = time.perf_counter()
+    maximum_thickness = max((_nominal_thickness(part) for part in parts), default=0.0)
+    broad_search_distance = max(
+        config.adjacency.search_distance,
+        config.tee.max_gap,
+        config.butt.max_gap,
+        config.lap.max_gap,
+    ) + maximum_thickness
+    pairs = list(
+        candidate_part_pairs(
+            parts,
+            broad_search_distance,
+            lambda first, second: _pair_search_distance(first, second, config),
+        )
+    )
+    workers = worker_count(
+        len(pairs), config.parallel_workers, config.parallel_cpu_fraction
+    )
+    projection_work = sum(
+        first.edge_count + second.edge_count
+        for first, second in pairs
+        if first.shape_type == "shell" and second.shape_type == "shell"
+    )
+    caches_available = all(
+        part.working_shape_ref and Path(part.working_shape_ref).is_file()
+        for pair in pairs
+        for part in pair
+    )
+    use_processes = (
+        workers > 1
+        and caches_available
+    )
+    used_native_parallel = False
+    if not use_processes:
+        global _NATIVE_PARALLEL
+        previous_native_parallel = _NATIVE_PARALLEL
+        _NATIVE_PARALLEL = (
+            config.parallel_workers != 1 and workers == 1 and projection_work >= 256
+        )
+        used_native_parallel = _NATIVE_PARALLEL
+        try:
+            results = [_detect_pair_safe(pair, shape_store, config) for pair in pairs]
+        finally:
+            _NATIVE_PARALLEL = previous_native_parallel
+    else:
+        batches = _balanced_pair_batches(pairs, workers)
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            batch_results = list(pool.map(_detect_pair_batch, batches, [config] * len(batches)))
+        indexed_results = [result for batch in batch_results for result in batch]
+        results = [result for _index, result in sorted(indexed_results)]
+    found = [result for result in results if result is not None]
+    LOGGER.info(
+        "Weld detection completed: parts=%d pairs=%d candidates=%d workers=%d "
+        "mode=%s estimated_work=%d elapsed=%.3fs",
+        len(parts),
+        len(pairs),
+        len(found),
+        workers,
+        "process" if use_processes else "native" if used_native_parallel else "serial",
+        projection_work,
+        time.perf_counter() - started,
+    )
+    return [item[0] for item in found], [item[1] for item in found]

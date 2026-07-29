@@ -11,4 +11,5 @@ Project/
 *.log
 command.tcl
 ct_reader.msg
+diagnostics/
 

@@ -53,6 +53,8 @@ class LapWeldConfig(BaseModel):
 
 
 class WeldConfig(BaseModel):
+    parallel_workers: int = Field(default=0, ge=0)
+    parallel_cpu_fraction: float = Field(default=2 / 3, gt=0, le=1)
     plate_max_thickness: float = Field(default=10.0, gt=0)
     adjacency: AdjacencyConfig = AdjacencyConfig()
     tee: TeeWeldConfig = TeeWeldConfig()

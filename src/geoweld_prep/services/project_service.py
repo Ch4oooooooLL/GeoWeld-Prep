@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import shutil
+import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,18 +25,33 @@ from geoweld_prep.domain.weld import (
     WeldSurfaceRecord,
     WeldType,
 )
-from geoweld_prep.geometry.step_io import ImportResult, ShapeStore, read_step, write_step
+from geoweld_prep.geometry.step_io import (
+    ImportResult,
+    ShapeStore,
+    _new_document,
+    read_step,
+    write_step,
+)
+from geoweld_prep.geometry.validity import analyze_geometry
 from geoweld_prep.geometry.weld_step_io import write_complete_step
 from geoweld_prep.persistence.database import ProjectDatabase
 from geoweld_prep.persistence.manifest import build_v0_manifest, write_manifest
 from geoweld_prep.utils.exceptions import ProjectError
 from geoweld_prep.utils.logging import configure_logging
-from geoweld_prep.weld_creation import build_weld_surface, weld_surface_step_name
+from geoweld_prep.utils.parallel import worker_count
+from geoweld_prep.weld_creation import (
+    build_weld_surface,
+    build_weld_surface_cache_only,
+    weld_surface_step_name,
+)
 from geoweld_prep.weld_creation.topology_builder import (
     TopologyViewData,
     build_topology_view_data,
 )
 from geoweld_prep.weld_recognition import detect_weld_candidates
+
+
+LOGGER = logging.getLogger("geoweld_prep.services.project_service")
 
 
 @dataclass(slots=True)
@@ -132,13 +150,19 @@ class ProjectService:
         if extension not in {".step", ".stp"}:
             raise ProjectError("GeoWeld Prep supports STEP files (.step/.stp) only.")
         target = session.project.path / "source" / "source_model.step"
-        if source.resolve() != target.resolve():
-            shutil.copy2(source, target)
+        # Read beside the original file first. STEP assemblies may use relative
+        # external references; copying only the main file before translation
+        # makes those otherwise valid HyperMesh components disappear.
+        import_source = source.resolve()
         result = read_step(
-            target,
+            import_source,
             session.project.path / "cache" / "parts",
             self.config.geometry.precision_digits,
+            heal_shapes=self.config.import_.heal_shapes,
+            create_brep_cache=self.config.import_.create_brep_cache,
         )
+        if import_source != target.resolve():
+            shutil.copy2(import_source, target)
         session.project.source_file = str(target)
         session.project.state = ProjectState.IMPORTED
         session.project.warnings = result.warnings
@@ -158,10 +182,45 @@ class ProjectService:
     def reload_geometry(self, session: ProjectSession) -> ImportResult:
         if not session.project.source_file:
             raise ProjectError("Project has no source STEP file.")
+        cache_dir = session.project.path / "cache" / "parts"
+        cached_store = ShapeStore()
+        cache_complete = bool(session.parts)
+        builder = BRep_Builder()
+        for part in session.parts:
+            cache_path = cache_dir / f"{part.uid}.brep"
+            if not cache_path.is_file():
+                cache_complete = False
+                break
+            shape = TopoDS_Shape()
+            if not BRepTools.Read_s(shape, str(cache_path), builder):
+                cache_complete = False
+                break
+            part.source_shape_ref = str(cache_path)
+            part.working_shape_ref = str(cache_path)
+            part.warnings = [
+                warning
+                for warning in part.warnings
+                if not warning.startswith(("INVALID_SHAPE", "CAE_COMPATIBLE_GEOMETRY"))
+            ]
+            current_warning = analyze_geometry(shape).warning_code
+            if current_warning:
+                part.warnings.append(current_warning)
+            cached_store.add(part.uid, shape)
+        if cache_complete:
+            session.shape_store = cached_store
+            return ImportResult(
+                session.assembly,
+                session.parts,
+                cached_store,
+                _new_document(),
+                list(session.project.warnings),
+            )
         result = read_step(
             Path(session.project.source_file),
             session.project.path / "cache" / "parts",
             self.config.geometry.precision_digits,
+            heal_shapes=self.config.import_.heal_shapes,
+            create_brep_cache=self.config.import_.create_brep_cache,
         )
         prior = {part.geometry_fingerprint: part for part in session.parts}
         for part in result.parts:
@@ -380,6 +439,7 @@ class ProjectService:
         return candidate
 
     def build_weld_surfaces(self, session: ProjectSession) -> list[WeldSurfaceRecord]:
+        started = time.perf_counter()
         targets = [
             candidate
             for candidate in session.weld_candidates
@@ -397,7 +457,9 @@ class ProjectService:
         session.weld_shape_store = ShapeStore()
         cache_dir = session.project.path / "cache" / "weld_surfaces"
         part_names = {part.uid: part.source_name for part in session.parts}
-        for candidate in targets:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        def build(candidate: WeldCandidate):
             connected_names = (
                 part_names[candidate.part_a_uid],
                 part_names[candidate.part_b_uid],
@@ -409,13 +471,66 @@ class ProjectService:
                     self.config.geometry_quality,
                     connected_names,
                 )
+                return record, shape, ""
+            except Exception as exc:
+                return None, None, str(exc)
+
+        workers = worker_count(
+            len(targets),
+            self.config.weld.parallel_workers,
+            self.config.weld.parallel_cpu_fraction,
+        )
+        build_work = sum(
+            len(strip.get("source_points", [])) + len(strip.get("target_points", []))
+            for candidate in targets
+            for strip in candidate.evidence.get("projection_strips", [])
+            if isinstance(strip, dict)
+        )
+        use_processes = workers > 1 and (
+            self.config.weld.parallel_workers > 1
+            or len(targets) >= 64
+            or build_work >= 5_000
+        )
+        if not use_processes:
+            results = [build(candidate) for candidate in targets]
+        else:
+            connected_names = [
+                (part_names[item.part_a_uid], part_names[item.part_b_uid]) for item in targets
+            ]
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                cached_results = list(
+                    pool.map(
+                        build_weld_surface_cache_only,
+                        targets,
+                        [cache_dir] * len(targets),
+                        [self.config.geometry_quality] * len(targets),
+                        connected_names,
+                    )
+                )
+            results = []
+            for record, error in cached_results:
+                if record is None:
+                    results.append((None, None, error))
+                    continue
+                shape = TopoDS_Shape()
+                if not BRepTools.Read_s(shape, record.shape_ref, BRep_Builder()):
+                    results.append((None, None, f"Cannot reload {record.shape_ref}"))
+                else:
+                    results.append((record, shape, ""))
+
+        for candidate, (record, shape, error) in zip(targets, results, strict=True):
+            connected_names = (
+                part_names[candidate.part_a_uid],
+                part_names[candidate.part_b_uid],
+            )
+            if record is not None and shape is not None:
                 session.weld_surfaces.append(record)
                 session.weld_shape_store.add(record.uid, shape)
                 candidate.status = WeldCandidateStatus.BUILT
                 candidate.weld_surface_uid = record.uid
-            except Exception as exc:
+            else:
                 candidate.status = WeldCandidateStatus.FAILED
-                candidate.warning_codes.append(f"BUILD_FAILED: {exc}")
+                candidate.warning_codes.append(f"BUILD_FAILED: {error}")
                 digest = hashlib.sha256(candidate.uid.encode("utf-8")).hexdigest()[:12].upper()
                 session.weld_surfaces.append(
                     WeldSurfaceRecord(
@@ -428,7 +543,7 @@ class ProjectService:
                         min_edge_length=0.0,
                         valid=False,
                         status="failed",
-                        warning_codes=[f"BUILD_FAILED: {exc}"],
+                        warning_codes=[f"BUILD_FAILED: {error}"],
                     )
                 )
         self.save(session)
@@ -440,6 +555,16 @@ class ProjectService:
         database.snapshot(
             ProjectState.WELD_CREATION.value,
             {"weld_surfaces": [surface.to_dict() for surface in session.weld_surfaces]},
+        )
+        LOGGER.info(
+            "Weld surface build completed: targets=%d built=%d workers=%d mode=%s "
+            "estimated_work=%d elapsed=%.3fs",
+            len(targets),
+            sum(surface.status == "built" for surface in session.weld_surfaces),
+            workers,
+            "process" if use_processes else "serial",
+            build_work,
+            time.perf_counter() - started,
         )
         return session.weld_surfaces
 

@@ -154,6 +154,33 @@ def test_requested_features_use_projected_boundaries_and_build_continuous_shells
     }
     assert expected.keys() <= by_pair.keys()
 
+    folded_t = by_pair[
+        frozenset(("SC02_FOLDED_T_BASE", "SC02_FOLDED_T_PROFILE_WEB"))
+    ]
+    folded_strips = folded_t.evidence["projection_strips"]
+    source_feature_points = {
+        tuple(round(value, 6) for value in point)
+        for strip in folded_strips
+        for point in (strip["source_points"][0], strip["source_points"][-1])
+    }
+    target_feature_points = {
+        tuple(round(value, 6) for value in point)
+        for strip in folded_strips
+        for point in (strip["target_points"][0], strip["target_points"][-1])
+    }
+    assert source_feature_points == {
+        (150.0, 35.0, 1.5),
+        (194.485338, 35.0, 1.5),
+        (212.485338, 35.0, 15.5),
+        (260.0, 35.0, 15.5),
+    }
+    assert target_feature_points == {
+        (150.0, 35.0, 0.0),
+        (195.0, 35.0, 0.0),
+        (213.0, 35.0, 14.0),
+        (260.0, 35.0, 14.0),
+    }
+
     for pair, (weld_type, mode, strip_count) in expected.items():
         candidate = by_pair[pair]
         assert candidate.weld_type == weld_type
@@ -232,7 +259,9 @@ def test_complete_shell_export_has_valid_shared_topology(tmp_path: Path) -> None
         [session.weld_shape_store.get(surface.uid) for surface in surfaces],
         1e-5,
     )
-    assert feature_matches.rail_edge_count == 63
+    # Feature 2 contributes all six source/target rails once its fold endpoint
+    # is snapped to the original base feature edge (the old projection lost one).
+    assert feature_matches.rail_edge_count == 64
     assert (
         feature_matches.equivalent_rail_edge_count
         == feature_matches.rail_edge_count
@@ -284,7 +313,7 @@ def test_complete_shell_export_has_valid_shared_topology(tmp_path: Path) -> None
         for item in diagnostics
         if item.weld_shape_index == folded_t_index
     )
-    assert folded_t_counts == [2, 2, 2, 3, 3]
+    assert folded_t_counts == [2, 2, 2, 3, 3, 3]
 
     perforated_lap_index = next(
         index
